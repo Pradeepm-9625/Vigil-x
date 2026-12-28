@@ -201,7 +201,7 @@ public class ProjectHierarchyValidation extends BasePage {
         }
 
         if ("Site".equalsIgnoreCase(kind)) {
-            selectVxddOption(dialog, "Select site type", null, "Station");
+            selectSiteType(dialog, "Station");
         }
 
         // Confirmed live: this environment's real contact list has no "Dont delete" entry (that
@@ -305,6 +305,17 @@ public class ProjectHierarchyValidation extends BasePage {
                 // one-shot check) gives it the moment it needs to settle.
                 if (SoakUiUtils.waitVisible(exactMatch, 2000)) {
                     target = exactMatch;
+                } else {
+                    // Confirmed live: Time Zone options carry a long suffix, e.g. "Asia/Kolkata
+                    // (UTC+05:30 India Standard Time - ...)", and that list has no search input - so
+                    // an exact-text match never hits and the fallback picked "None" ("Timezone is
+                    // required"). Accept an option that STARTS with the wanted text instead.
+                    Locator prefixMatch = items.filter(new Locator.FilterOptions().setHasText(Pattern.compile(
+                            "^\\s*" + escapeRegex(exactOptionText) + "(\\s|\\(|$)", Pattern.CASE_INSENSITIVE)))
+                            .first();
+                    if (prefixMatch.count() > 0) {
+                        target = prefixMatch;
+                    }
                 }
             }
 
@@ -316,6 +327,48 @@ public class ProjectHierarchyValidation extends BasePage {
             target.click(new Locator.ClickOptions().setTimeout(ELEMENT_TIMEOUT_MS));
         } catch (Exception exception) {
             System.err.println("[PROJECT HIERARCHY]   '" + triggerLabel + "' option could not be selected: "
+                    + SoakUiUtils.firstLine(exception.getMessage()));
+        }
+    }
+
+    /**
+     * Site Type - confirmed live, NOT a vxdd dropdown: it is a type-ahead combobox (textbox "Select
+     * or enter site type" + an "Open options" button), so the old "Select site type" button lookup
+     * never found anything. Opens its options and picks {@code preferred} when listed, else the
+     * first listed option; if no option list appears at all, types {@code preferred} as free text
+     * (the field accepts "enter site type").
+     */
+    private void selectSiteType(Locator dialog, String preferred) {
+        Locator input = dialog.getByRole(AriaRole.TEXTBOX,
+                new Locator.GetByRoleOptions().setName("Select or enter site type").setExact(false)).first();
+        if (!SoakUiUtils.waitVisible(input, 3000)) {
+            System.out.println("[PROJECT HIERARCHY]   'Site Type' field not present; skipping.");
+            return;
+        }
+        try {
+            input.click(new Locator.ClickOptions().setTimeout(ELEMENT_TIMEOUT_MS));
+            Locator options = page.getByRole(AriaRole.OPTION);
+            if (!SoakUiUtils.waitVisible(options.first(), 2000)) {
+                Locator openOptions = input.locator("xpath=ancestor::*[.//button[@aria-label='Open options']][1]")
+                        .getByRole(AriaRole.BUTTON, new Locator.GetByRoleOptions().setName("Open options")).first();
+                if (openOptions.count() > 0) {
+                    openOptions.click(new Locator.ClickOptions().setTimeout(ELEMENT_TIMEOUT_MS));
+                }
+            }
+            if (SoakUiUtils.waitVisible(options.first(), 2000)) {
+                Locator wanted = options.filter(new Locator.FilterOptions().setHasText(Pattern.compile(
+                        "^\\s*" + escapeRegex(preferred) + "\\s*$", Pattern.CASE_INSENSITIVE))).first();
+                Locator target = wanted.count() > 0 ? wanted : options.first();
+                String text = target.innerText().strip();
+                target.click(new Locator.ClickOptions().setTimeout(ELEMENT_TIMEOUT_MS));
+                System.out.println("[PROJECT HIERARCHY]   Site Type selected: " + text);
+                return;
+            }
+            input.fill(preferred);
+            input.press("Enter");
+            System.out.println("[PROJECT HIERARCHY]   Site Type entered: " + preferred);
+        } catch (Exception exception) {
+            System.err.println("[PROJECT HIERARCHY]   'Site Type' could not be set: "
                     + SoakUiUtils.firstLine(exception.getMessage()));
         }
     }
@@ -483,9 +536,47 @@ public class ProjectHierarchyValidation extends BasePage {
 
     /** The tree row whose accessible name starts with {@code name} (its own "Open actions menu" suffix excluded). */
     private Locator findTreeItemByName(String name) {
-        SoakUiUtils.expandCollapsedTreeNodes(page, 6, 10000);
-        return page.getByRole(AriaRole.TREEITEM, new Page.GetByRoleOptions()
+        expandCollapsedHierarchyTreeNodes(6, 10000);
+        return page.getByRole(AriaRole.TREE).getByRole(AriaRole.TREEITEM, new Locator.GetByRoleOptions()
                 .setName(Pattern.compile("^" + escapeRegex(name), Pattern.CASE_INSENSITIVE))).first();
+    }
+
+    /**
+     * Same as {@link SoakUiUtils#expandCollapsedTreeNodes} but scoped to the Project Hierarchy tree
+     * only. The shared helper clicks every {@code [aria-expanded='false']} on the whole page -
+     * confirmed live, that includes the left sidebar's collapsed "Devices" menu toggle, so the first
+     * lookup after Create Node navigated to /devices and every later step (Update Node, Create/Update
+     * /Delete Site, Delete Node, then the Audit Logs tab) could no longer find anything. Only the
+     * tree's own collapsed treeitems are expanded here (clicking the row's expand icon, never the
+     * row itself, so the selected row / details panel is not changed).
+     */
+    private void expandCollapsedHierarchyTreeNodes(int maxAttempts, long budgetMs) {
+        long deadline = System.currentTimeMillis() + budgetMs;
+        for (int attempt = 0; attempt < maxAttempts && System.currentTimeMillis() < deadline; attempt++) {
+            Locator collapsed = page.locator("[role='tree'] [role='treeitem'][aria-expanded='false']");
+            int count = Math.min(collapsed.count(), 80);
+            if (count == 0) {
+                return;
+            }
+            boolean expanded = false;
+            for (int index = 0; index < count && System.currentTimeMillis() < deadline; index++) {
+                try {
+                    Locator item = collapsed.nth(index);
+                    Locator icon = item.locator(":scope > .MuiTreeItem-content .MuiTreeItem-iconContainer").first();
+                    Locator toggle = icon.count() > 0 ? icon : item.locator(":scope > .MuiTreeItem-content").first();
+                    if (toggle.count() > 0 && toggle.isVisible()) {
+                        toggle.click(new Locator.ClickOptions().setTimeout(500));
+                        expanded = true;
+                        page.waitForTimeout(150);
+                    }
+                } catch (Exception ignored) {
+                    // Try the next collapsed row.
+                }
+            }
+            if (!expanded) {
+                return;
+            }
+        }
     }
 
     /**

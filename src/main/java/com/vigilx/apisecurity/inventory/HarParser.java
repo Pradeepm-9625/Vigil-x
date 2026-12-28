@@ -112,7 +112,7 @@ public final class HarParser {
         if (text.isBlank()) {
             return null;
         }
-        return com.vigilx.utils.SecretMasker.maskBody(text, 4000);
+        return com.vigilx.utils.SecretMasker.maskBody(text, Integer.MAX_VALUE);
     }
 
     private static boolean isStaticAsset(String url) {
