@@ -179,6 +179,28 @@ public final class LoadTestPlanBuilder {
                                       List<java.util.Map<String, String>> extraHeaders,
                                       List<String> schemes, String loginEmail, String loginPassword,
                                       String devicePassword, LoadProfile profile) {
+        return buildOrdered(testPlanName, defaultHost, defaultPort, bearerToken, definitions, extraHeaders,
+                schemes, loginEmail, loginPassword, devicePassword, profile, null, null);
+    }
+
+    /**
+     * As above, plus:
+     *
+     * @param createdIds     same-index-aligned with {@code definitions}: the {@code "id"} each captured
+     *                       POST really returned (else {@code null}). When known, a captured id is only
+     *                       ever chained to the POST that actually created it - and chained everywhere
+     *                       it appears afterwards (path, query, body, any method) - instead of being
+     *                       guessed from "the latest POST on the same base path" (which pointed reads of
+     *                       other, pre-existing records at a just-created/deleted one -> 404).
+     * @param uploadFilePath a real file to send for every multipart upload sampler (else the old
+     *                       text placeholder, which the server rejects as "Unsupported file type").
+     */
+    public static String buildOrdered(String testPlanName, String defaultHost, int defaultPort,
+                                      String bearerToken, List<ApiDefinition> definitions,
+                                      List<java.util.Map<String, String>> extraHeaders,
+                                      List<String> schemes, String loginEmail, String loginPassword,
+                                      String devicePassword, LoadProfile profile, List<String> createdIds,
+                                      String uploadFilePath) {
         StringBuilder xml = new StringBuilder();
         appendPlanOpen(xml, testPlanName, bearerToken, new String[][] {
                 {"loginEmail", loginEmail}, {"loginPassword", loginPassword},
@@ -210,8 +232,24 @@ public final class LoadTestPlanBuilder {
         String[] rewrittenPath = new String[total];
         String[] rewrittenBody = new String[total];
         java.util.Map<String, Integer> knownIds = new java.util.HashMap<>();
+        // The id each captured POST really returned (null = unknown -> the base-path heuristic below
+        // applies unchanged). A POST whose id IS known is only ever chained to that exact id.
+        String[] postId = new String[total];
+        if (createdIds != null) {
+            for (int j = 0; j < total && j < createdIds.size(); j++) {
+                ApiDefinition d = definitions.get(j);
+                String id = createdIds.get(j);
+                if (id != null && !id.isBlank() && "POST".equals(d.method()) && !isLoginApi(d)) {
+                    postId[j] = id;
+                }
+            }
+        }
+        java.util.Map<String, Integer> exactOwner = new java.util.HashMap<>();
         for (int j = 0; j < total; j++) {
             ApiDefinition d = definitions.get(j);
+            if (j > 0 && postId[j - 1] != null) {
+                exactOwner.put(postId[j - 1], j - 1);
+            }
             // Parent-id chaining: a body field like "sectionId":"<uuid>" references a record created
             // earlier in the capture (POST .../sections), which does not exist on replay (404). Point it
             // at the id that earlier POST returns; the extractor default keeps the captured id.
@@ -234,6 +272,11 @@ public final class LoadTestPlanBuilder {
                                 source = k;
                             }
                         }
+                    }
+                    // That POST's real created id is known and is a DIFFERENT record: this field
+                    // references something pre-existing - keep it (an exact match is chained below).
+                    if (source >= 0 && postId[source] != null && !postId[source].equals(m.group(2))) {
+                        source = -1;
                     }
                     if (source < 0) {
                         m.appendReplacement(out, java.util.regex.Matcher.quoteReplacement(m.group()));
@@ -289,6 +332,12 @@ public final class LoadTestPlanBuilder {
                     continue;
                 }
                 Integer post = lastPost.get(String.join("/", java.util.Arrays.copyOfRange(norm, 0, k)));
+                // Same base, but that POST really created a DIFFERENT record: this segment is some
+                // other (pre-existing) record, never the just-created one - leave it literal. A
+                // segment that IS a known created id is chained by the exact pass below instead.
+                if (post != null && postId[post] != null && !postId[post].equals(real[k])) {
+                    post = null;
+                }
                 if (post != null) {
                     if (createdVar[post] == null) {
                         createdVar[post] = "createdId_" + (post + 1);
@@ -307,11 +356,45 @@ public final class LoadTestPlanBuilder {
             }
         }
 
+        // Exact created-id chaining: every later occurrence of an id a captured POST really returned -
+        // in the path (any segment, any method, e.g. POST /devices/{id}/decommission), the query
+        // (e.g. ?deviceId=, ?cameraId=) or the body - becomes that POST's ${createdId_N}. Computed
+        // before emitting so the creating POST gets its extractor (default = the captured id, so a
+        // failed create still replays exactly as before).
+        java.util.List<java.util.Map<String, String>> idSubstitutions = new java.util.ArrayList<>();
+        for (int i = 0; i < total; i++) {
+            ApiDefinition d = definitions.get(i);
+            String text = (rewrittenPath[i] != null ? rewrittenPath[i] : String.valueOf(d.samplePath()))
+                    + "?" + (d.sampleQuery() == null ? "" : d.sampleQuery())
+                    + "\n" + (rewrittenBody[i] != null ? rewrittenBody[i]
+                            : (d.sampleRequestBody() == null ? "" : d.sampleRequestBody()));
+            java.util.Map<String, String> subs = new java.util.LinkedHashMap<>();
+            java.util.Map<String, Integer> latest = new java.util.HashMap<>();
+            for (int k = 0; k < i; k++) {
+                if (postId[k] != null) {
+                    latest.put(postId[k], k);
+                }
+            }
+            for (java.util.Map.Entry<String, Integer> owner : latest.entrySet()) {
+                if (!text.contains(owner.getKey())) {
+                    continue;
+                }
+                int k = owner.getValue();
+                if (createdVar[k] == null) {
+                    createdVar[k] = "createdId_" + (k + 1);
+                    createdDefault[k] = postId[k];
+                }
+                subs.put(owner.getKey(), "${" + createdVar[k] + "}");
+            }
+            idSubstitutions.add(subs);
+        }
+
         for (int index = 0; index < definitions.size(); index++) {
             ApiDefinition definition = definitions.get(index);
             boolean login = isLoginApi(definition);
             java.util.Map<String, String> headers = extraHeaders.get(index);
             String multipartBody = null;
+            String uploadField = null;
             if (headers != null) {
                 String contentTypeKey = null;
                 for (String key : headers.keySet()) {
@@ -320,7 +403,14 @@ public final class LoadTestPlanBuilder {
                         contentTypeKey = key;
                     }
                 }
-                if (contentTypeKey != null) {
+                if (contentTypeKey != null && uploadFilePath != null) {
+                    // A real file is available: send it as a genuine JMeter file upload (the server
+                    // rejects the text placeholder below: 400 "Unsupported file type: text/plain").
+                    // JMeter writes its own multipart Content-Type + boundary, so the captured one goes.
+                    headers = new java.util.LinkedHashMap<>(headers);
+                    headers.remove(contentTypeKey);
+                    uploadField = multipartFieldName(definition.sampleRequestBody());
+                } else if (contentTypeKey != null) {
                     // The captured multipart body is truncated/binary and its boundary can't be replayed
                     // ("Multipart: Unexpected end of form" -> 400): rebuild a complete, valid form.
                     headers = new java.util.LinkedHashMap<>(headers);
@@ -329,9 +419,11 @@ public final class LoadTestPlanBuilder {
                 }
             }
             appendOrderedSampler(xml, index + 1, definition, schemes.get(index), login, rewrittenPath[index],
-                    multipartBody != null ? multipartBody
+                    uploadField != null ? null
+                            : multipartBody != null ? multipartBody
                             : uniqueNames(definition, rewrittenBody[index] != null
-                                    ? rewrittenBody[index] : definition.sampleRequestBody()));
+                                    ? rewrittenBody[index] : definition.sampleRequestBody()),
+                    idSubstitutions.get(index), uploadField, uploadFilePath);
             xml.append("        <hashTree>\n");
             // A synthetic multipart body (above) is a placeholder, not the real captured upload - its
             // real file bytes/boundary were never capturable (Playwright's own postData() can't return
@@ -346,7 +438,30 @@ public final class LoadTestPlanBuilder {
             // uploads), which JMeter's own XStream loader cannot parse ("HeaderManager cannot be cast
             // to HashTree") - this silently produced an unloadable .jmx for any soak run that captured
             // at least one multipart upload.
-            boolean assertionWritten = multipartBody == null && appendResponseAssertion(xml, definition);
+            if (uploadField != null) {
+                // The plan-level HTTP Header Manager sends "Content-Type: application/json" on every
+                // sampler, which would replace the multipart/form-data; boundary=... header JMeter
+                // generates for this file upload. Drop it for this one sampler only, at runtime.
+                xml.append("          <JSR223PreProcessor guiclass=\"TestBeanGUI\" testclass=\"JSR223PreProcessor\" "
+                        + "testname=\"Use multipart Content-Type\" enabled=\"true\">\n");
+                xml.append("            <stringProp name=\"scriptLanguage\">groovy</stringProp>\n");
+                xml.append("            <stringProp name=\"parameters\"></stringProp>\n");
+                xml.append("            <stringProp name=\"filename\"></stringProp>\n");
+                xml.append("            <stringProp name=\"cacheKey\">true</stringProp>\n");
+                xml.append("            <stringProp name=\"script\">").append(escape(
+                        "def hm = sampler.getHeaderManager()\n"
+                        + "if (hm != null) {\n"
+                        + "    for (int i = hm.size() - 1; i >= 0; i--) {\n"
+                        + "        if ('Content-Type'.equalsIgnoreCase(hm.getHeader(i).getName())) {\n"
+                        + "            hm.remove(i)\n"
+                        + "        }\n"
+                        + "    }\n"
+                        + "}\n")).append("</stringProp>\n");
+                xml.append("          </JSR223PreProcessor>\n");
+                xml.append("          <hashTree/>\n");
+            }
+            boolean assertionWritten = multipartBody == null && uploadField == null
+                    && appendResponseAssertion(xml, definition);
             if (assertionWritten) {
                 xml.append("          <hashTree/>\n");
             }
@@ -409,11 +524,18 @@ public final class LoadTestPlanBuilder {
         }
         java.util.regex.Matcher m = java.util.regex.Pattern
                 .compile("(\"(?:name|role|[A-Za-z]+Name)\"\\s*:\\s*\")([^\"]*?)(\\d{10,13})?(\")").matcher(body);
+        // "role" is the record's own label ONLY on the roles create itself (POST .../roles). Anywhere
+        // else it is a REFERENCE to an existing role's id - confirmed live: POST /onboarding/users
+        // carries "role":"qc", and suffixing it ("qc1794822623139") made the server fail with 500
+        // "invalid input syntax for type uuid". Never touch it there.
+        String path = definition.samplePath() == null ? "" : definition.samplePath().toLowerCase(java.util.Locale.ROOT);
+        boolean rolesCreate = path.replaceAll("/+$", "").endsWith("/roles");
         StringBuffer out = new StringBuffer();
         boolean changed = false;
         while (m.find()) {
             String base = m.group(2);
-            if (base.contains("${") || (base.isBlank() && m.group(3) == null)) {
+            if (base.contains("${") || (base.isBlank() && m.group(3) == null)
+                    || (!rolesCreate && m.group(1).startsWith("\"role\""))) {
                 m.appendReplacement(out, java.util.regex.Matcher.quoteReplacement(m.group()));
                 continue;
             }
@@ -443,9 +565,39 @@ public final class LoadTestPlanBuilder {
                 + MULTIPART_BOUNDARY + "--\r\n";
     }
 
+    /** The captured multipart file field name ({@code name="..."; filename=...}), else {@code "file"}. */
+    private static String multipartFieldName(String captured) {
+        if (captured != null) {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("name=\"([^\"]+)\"; filename=\"").matcher(captured);
+            if (m.find()) {
+                return m.group(1);
+            }
+        }
+        return "file";
+    }
+
+    private static String mimeTypeOf(String filePath) {
+        String name = filePath.toLowerCase(java.util.Locale.ROOT);
+        if (name.endsWith(".png")) {
+            return "image/png";
+        }
+        if (name.endsWith(".gif")) {
+            return "image/gif";
+        }
+        if (name.endsWith(".webp")) {
+            return "image/webp";
+        }
+        if (name.endsWith(".svg")) {
+            return "image/svg+xml";
+        }
+        return "image/jpeg";
+    }
+
     private static void appendOrderedSampler(StringBuilder xml, int position, ApiDefinition definition,
                                              String scheme, boolean login, String pathOverride,
-                                             String bodyOverride) {
+                                             String bodyOverride, java.util.Map<String, String> idSubstitutions,
+                                             String uploadField, String uploadFilePath) {
         String host = definition.host() == null ? "" : definition.host();
         String domain = host.contains(":") ? host.substring(0, host.indexOf(':')) : host;
         // No explicit port: pin the scheme's own default, otherwise HTTP Request Defaults' port
@@ -466,6 +618,17 @@ public final class LoadTestPlanBuilder {
             String variable = login ? "loginPassword" : "devicePassword";
             body = body.replaceAll("(\"password\"\\s*:\\s*)\"\\*+\"", "$1\"\\${" + variable + "}\"");
         }
+        if (idSubstitutions != null) {
+            for (java.util.Map.Entry<String, String> sub : idSubstitutions.entrySet()) {
+                path = path.replace(sub.getKey(), sub.getValue());
+                if (body != null) {
+                    body = body.replace(sub.getKey(), sub.getValue());
+                }
+            }
+        }
+        if (uploadField != null) {
+            body = null;
+        }
         xml.append("        <HTTPSamplerProxy guiclass=\"HttpTestSampleGui\" testclass=\"HTTPSamplerProxy\" "
                 + "testname=\"").append(escape(position + ". " + definition.method() + " " + definition.samplePath()))
                 .append("\" enabled=\"true\">\n");
@@ -485,6 +648,22 @@ public final class LoadTestPlanBuilder {
             xml.append("                <boolProp name=\"HTTPArgument.always_encode\">false</boolProp>\n");
             xml.append("                <stringProp name=\"Argument.value\">").append(escape(body).replace("\r", "&#13;")).append("</stringProp>\n");
             xml.append("                <stringProp name=\"Argument.metadata\">=</stringProp>\n");
+            xml.append("              </elementProp>\n");
+            xml.append("            </collectionProp>\n");
+            xml.append("          </elementProp>\n");
+        }
+        if (uploadField != null) {
+            xml.append("          <boolProp name=\"HTTPSampler.DO_MULTIPART_POST\">true</boolProp>\n");
+            xml.append("          <elementProp name=\"HTTPsampler.Files\" elementType=\"HTTPFileArgs\">\n");
+            xml.append("            <collectionProp name=\"HTTPFileArgs.files\">\n");
+            xml.append("              <elementProp name=\"").append(escape(uploadFilePath))
+                    .append("\" elementType=\"HTTPFileArg\">\n");
+            xml.append("                <stringProp name=\"File.path\">").append(escape(uploadFilePath))
+                    .append("</stringProp>\n");
+            xml.append("                <stringProp name=\"File.paramname\">").append(escape(uploadField))
+                    .append("</stringProp>\n");
+            xml.append("                <stringProp name=\"File.mimetype\">").append(escape(mimeTypeOf(uploadFilePath)))
+                    .append("</stringProp>\n");
             xml.append("              </elementProp>\n");
             xml.append("            </collectionProp>\n");
             xml.append("          </elementProp>\n");

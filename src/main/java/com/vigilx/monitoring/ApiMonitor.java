@@ -102,6 +102,11 @@ public final class ApiMonitor {
     private static final String INVENTORY_FILE_NAME = "api-inventory.json";
     private static final int MAX_INVENTORY_ENTRIES = 5000;
     private static final int MAX_INVENTORY_BODY_CHARACTERS = 2000;
+    /**
+     * Request bodies are replayed verbatim by the generated JMX, so they are never truncated -
+     * a cut-off JSON payload is rejected by the server with a 400.
+     */
+    private static final int MAX_REQUEST_BODY_CHARACTERS = Integer.MAX_VALUE;
     private static final ObjectMapper INVENTORY_JSON = new ObjectMapper();
 
     /** A request in flight longer than this is treated as streaming and stops gating the page. */
@@ -168,9 +173,16 @@ public final class ApiMonitor {
         public final int status;
         public final Map<String, String> requestHeaders;
         public final String requestBody;
+        /** The top-level {@code "id"} a successful POST returned, else {@code null}. */
+        public final String createdId;
 
         CapturedRequest(long sequence, String method, String scheme, String host, String path, String query,
                         int status, Map<String, String> requestHeaders, String requestBody) {
+            this(sequence, method, scheme, host, path, query, status, requestHeaders, requestBody, null);
+        }
+
+        CapturedRequest(long sequence, String method, String scheme, String host, String path, String query,
+                        int status, Map<String, String> requestHeaders, String requestBody, String createdId) {
             this.sequence = sequence;
             this.method = method;
             this.scheme = scheme;
@@ -180,6 +192,7 @@ public final class ApiMonitor {
             this.status = status;
             this.requestHeaders = requestHeaders;
             this.requestBody = requestBody;
+            this.createdId = createdId;
         }
     }
 
@@ -616,7 +629,7 @@ public final class ApiMonitor {
                     responseHeaders.getOrDefault("content-type", ""),
                     SecretMasker.maskHeaders(safeRequestHeaders(request)),
                     SecretMasker.maskHeaders(responseHeaders),
-                    SecretMasker.maskBody(safeRequestBody(request), MAX_INVENTORY_BODY_CHARACTERS),
+                    SecretMasker.maskBody(safeRequestBody(request), MAX_REQUEST_BODY_CHARACTERS),
                     SecretMasker.maskBody(body, MAX_INVENTORY_BODY_CHARACTERS),
                     resourceType, currentPage, currentOperation, currentIteration);
 
@@ -644,11 +657,37 @@ public final class ApiMonitor {
             ALL_REQUESTS.add(new CapturedRequest(ALL_REQUESTS_SEQUENCE.incrementAndGet(), safeMethod(request),
                     uri.getScheme() == null ? "http" : uri.getScheme(), host, path, uri.getQuery(), status,
                     SecretMasker.maskHeaders(safeRequestHeaders(request)),
-                    SecretMasker.maskBody(safeRequestBody(request), MAX_INVENTORY_BODY_CHARACTERS)));
+                    SecretMasker.maskBody(safeRequestBody(request), MAX_REQUEST_BODY_CHARACTERS),
+                    createdIdOf(safeMethod(request), status, response)));
         } catch (Exception exception) {
             ALL_REQUESTS_DROPPED.incrementAndGet();
             System.err.println("[API MONITOR] Could not record a captured request occurrence: "
                     + exception.getMessage());
+        }
+    }
+
+    /**
+     * The top-level {@code "id"} a successful POST returned (the same {@code $.id} the generated JMX
+     * extracts), so the replay can swap exactly that captured id - and nothing else - for the id the
+     * replayed POST creates. {@code null} for anything else or when no such id exists.
+     */
+    private static String createdIdOf(String method, int status, Response response) {
+        if (!"POST".equals(method) || status < 200 || status >= 300) {
+            return null;
+        }
+        try {
+            String text = response.text();
+            if (text == null || text.isBlank() || !text.strip().startsWith("{")) {
+                return null;
+            }
+            com.fasterxml.jackson.databind.JsonNode id = INVENTORY_JSON.readTree(text).get("id");
+            if (id == null || !(id.isTextual() || id.isNumber())) {
+                return null;
+            }
+            String value = id.asText().strip();
+            return value.isEmpty() ? null : value;
+        } catch (Exception exception) {
+            return null;
         }
     }
 

@@ -486,12 +486,26 @@ public class LiveViewCrudPage extends BasePage {
             // Pattern.quote()-wrapped regex, which serializes to Java-only \Q...\E escaping that
             // silently never matches once it reaches Playwright's browser-side engine - the exact
             // bug already found and fixed in QCPage's own delete confirmation).
+            // Confirmed live: this app's confirmation reads "Delete View - This view will be ...",
+            // not "Are you sure" - so the old lookup never matched and every run stopped here,
+            // leaving the renamed test view behind. Accept either wording (case-insensitive JS-safe
+            // regex, no \Q..\E). If the confirmation is not exposed as role=dialog, fall back to the
+            // innermost container holding that text plus its own "Delete" button.
+            Pattern confirmText = Pattern.compile("Are you sure|This view will be|Delete View",
+                    Pattern.CASE_INSENSITIVE);
             Locator confirmDialog = page.getByRole(AriaRole.DIALOG)
-                    .filter(new Locator.FilterOptions().setHasText("Are you sure"))
+                    .filter(new Locator.FilterOptions().setHasText(confirmText))
                     .first();
             if (!SoakUiUtils.waitVisible(confirmDialog, ELEMENT_TIMEOUT_MS)) {
-                System.err.println("[LIVE VIEW CRUD]   Delete confirmation dialog not found.");
-                return false;
+                confirmDialog = page.locator("div")
+                        .filter(new Locator.FilterOptions().setHasText(confirmText))
+                        .filter(new Locator.FilterOptions().setHas(page.getByRole(AriaRole.BUTTON,
+                                new Page.GetByRoleOptions().setName("Delete").setExact(true))))
+                        .last();
+                if (!SoakUiUtils.waitVisible(confirmDialog, 3000)) {
+                    System.err.println("[LIVE VIEW CRUD]   Delete confirmation dialog not found.");
+                    return false;
+                }
             }
             Locator confirmDelete = confirmDialog.getByRole(AriaRole.BUTTON,
                     new Locator.GetByRoleOptions().setName("Delete").setExact(true)).first();

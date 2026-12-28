@@ -77,6 +77,7 @@ public final class SoakApiJmxGenerator {
             List<ApiDefinition> definitions = new ArrayList<>();
             List<Map<String, String>> extraHeaders = new ArrayList<>();
             List<String> schemes = new ArrayList<>();
+            List<String> createdIds = new ArrayList<>();
             List<Unconverted> unconverted = new ArrayList<>();
             for (CapturedRequest request : captured) {
                 String problem = conversionProblem(request);
@@ -92,6 +93,7 @@ public final class SoakApiJmxGenerator {
                         request.status, ApiDefinition.Source.API_MONITOR, authObserved, body));
                 extraHeaders.add(replayHeaders(request.requestHeaders));
                 schemes.add(request.scheme);
+                createdIds.add(request.createdId);
             }
 
             String defaultHost = definitions.isEmpty() ? "" : definitions.get(0).host();
@@ -112,7 +114,7 @@ public final class SoakApiJmxGenerator {
                     definitions, extraHeaders, schemes,
                     ConfigReader.getOrDefault("username", ""), ConfigReader.getOrDefault("password", ""),
                     ConfigReader.getOrDefault("device.creation.password", ""),
-                    LoadProfile.fromConfig());
+                    LoadProfile.fromConfig(), createdIds, uploadFilePath());
 
             Path jmxDirectory = soakRunDirectory.resolve("jmx");
             Files.createDirectories(jmxDirectory);
@@ -133,6 +135,28 @@ public final class SoakApiJmxGenerator {
             System.err.println("[SOAK JMX] Could not generate this run's JMX file: " + exception.getMessage());
             return null;
         }
+    }
+
+    /**
+     * Absolute path of the real image the UI flows upload (profile picture, else organisation logo),
+     * sent by every multipart upload sampler on replay; {@code null} if neither file exists (the
+     * sampler then keeps its old text placeholder).
+     */
+    private static String uploadFilePath() {
+        for (String key : new String[] {"user.creation.profile.picture", "organisation.logo.path"}) {
+            try {
+                String value = ConfigReader.getOrDefault(key, "");
+                if (value != null && !value.isBlank()) {
+                    Path file = Path.of(value.trim()).toAbsolutePath().normalize();
+                    if (Files.isRegularFile(file)) {
+                        return file.toString();
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Malformed path: try the next key.
+            }
+        }
+        return null;
     }
 
     /** {@code null} when convertible; otherwise the exact reason it is not. */
